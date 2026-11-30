@@ -13,6 +13,8 @@
 #        store the request body at <p>. chunked=1 serves it with
 #        Transfer-Encoding: chunked and no Content-Length; chunk is the write
 #        size (default 65536); trickle_ms sleeps that long between writes.
+#        status=<code> answers every GET of <p> with that status and a short
+#        JSON body instead (an upstream outage, e.g. 503).
 #   GET  /__stats?path=<p>   {"path","get","bytes_sent","in_flight","aborted",
 #                             "completed"}: body bytes written for <p> (all
 #                             GETs), GETs still writing, GETs whose peer went
@@ -61,6 +63,10 @@ class Handler(BaseHTTPRequestHandler):
             f = FILES.get(p)
         if f is None:
             return self._json(404, {"errors": [{"detail": "not found"}]})
+        if f["status"] != 200:
+            with LOCK:
+                stats(p)["get"] += 1
+            return self._json(f["status"], {"errors": [{"detail": "mock status"}]})
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("ETag", f["etag"])
@@ -137,6 +143,7 @@ class Handler(BaseHTTPRequestHandler):
             "chunk": max(1, int(q.get("chunk", ["65536"])[0])),
             "trickle_ms": int(q.get("trickle_ms", ["0"])[0]),
             "etag": '"' + hashlib.sha256(body).hexdigest()[:24] + '"',
+            "status": int(q.get("status", ["200"])[0]),
         }
         with LOCK:
             FILES[p] = entry

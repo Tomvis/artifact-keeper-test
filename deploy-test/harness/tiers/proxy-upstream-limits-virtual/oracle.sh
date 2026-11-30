@@ -37,8 +37,8 @@ note(){ echo "   $1"; DETAIL="${DETAIL}$1
 reset_case(){ FAILS=0; DETAIL=""; }
 finish_case(){ if [ "$FAILS" -eq 0 ]; then pass; else fail "$1" "$DETAIL"; fi; }
 
-mock_put(){ # <path> <file> -> bytes stored
-  curl -s --max-time 60 -X PUT --data-binary @"$2" "${MOCK}/__file?path=$1" | jqr '.bytes // empty'
+mock_put(){ # <path> <file> [query] -> bytes stored
+  curl -s --max-time 60 -X PUT --data-binary @"$2" "${MOCK}/__file?path=$1${3:+&$3}" | jqr '.bytes // empty'
 }
 mock_stat(){ # <path> <field>
   curl -s --max-time 10 "${MOCK}/__stats?path=$1" | jqr ".$2 // empty"
@@ -97,6 +97,11 @@ V_OL="pulv-vol-${SUF}"   # virtual over R_OL
 V_FT="pulv-vft-${SUF}"   # virtual over R_OL then R_OK
 V_NPM="pulv-vnpm-${SUF}" # virtual over R_NPM
 V_PY="pulv-vpy-${SUF}"   # virtual over R_PY
+R_GB="pulv-gb-${SUF}"    # generic, bytes_per_day 1
+R_GD="pulv-gd-${SUF}"    # generic, upstream answers 503 (an outage)
+R_OD="pulv-od-${SUF}"    # OCI, upstream answers 503 (an outage)
+V_GMIX="pulv-vgmix-${SUF}" # virtual over R_GB then R_GD
+V_OMIX="pulv-vomix-${SUF}" # virtual over R_OD then R_OB
 mk(){ # <key> <format> <repo_type> [upstream]
   local body
   if [ -n "${4:-}" ]; then
@@ -113,7 +118,8 @@ member(){ # <virtual> <member> <priority> -> http code
 }
 cleanup_repos(){
   local r
-  for r in "$V_OB" "$V_OL" "$V_FT" "$V_NPM" "$V_PY" "$R_OB" "$R_OL" "$R_OK" "$R_NPM" "$R_PY"; do
+  for r in "$V_OB" "$V_OL" "$V_FT" "$V_NPM" "$V_PY" "$V_GMIX" "$V_OMIX" \
+           "$R_OB" "$R_OL" "$R_OK" "$R_NPM" "$R_PY" "$R_GB" "$R_GD" "$R_OD"; do
     api DELETE "/api/v1/repositories/${r}" >/dev/null || true
   done
 }
@@ -136,20 +142,28 @@ cp "$W/spend.json" "$W/cold.json"
 [ -n "$(mock_put /n/spend "$W/spend.json")" ] || SETUP_ERR="${SETUP_ERR} mock:spend"
 [ -n "$(mock_put /n/coldpkg "$W/cold.json")" ] || SETUP_ERR="${SETUP_ERR} mock:coldpkg"
 [ -n "$(mock_put /py/simple/bigpkg/ "$W/simple.html")" ] || SETUP_ERR="${SETUP_ERR} mock:simple"
+[ "$(mock_put /g/spend.bin "$W/c1.bin")" = "4096" ] || SETUP_ERR="${SETUP_ERR} mock:gspend"
+[ "$(mock_put /g/cold.bin "$W/c2.bin")" = "4096" ] || SETUP_ERR="${SETUP_ERR} mock:gcold"
+[ -n "$(mock_put /gd/cold.bin "$W/c2.bin" status=503)" ] || SETUP_ERR="${SETUP_ERR} mock:gd"
+[ -n "$(mock_put "/od/v2/app/blobs/${D2}" "$W/c2.bin" status=503)" ] || SETUP_ERR="${SETUP_ERR} mock:od"
 [ "$(mk "$R_OB" docker remote "${UP}/ob/")" = "$R_OB" ] || SETUP_ERR="${SETUP_ERR} ${R_OB}"
 [ "$(mk "$R_OL" docker remote "${UP}/ol/")" = "$R_OL" ] || SETUP_ERR="${SETUP_ERR} ${R_OL}"
 [ "$(mk "$R_OK" docker remote "${UP}/ok/")" = "$R_OK" ] || SETUP_ERR="${SETUP_ERR} ${R_OK}"
 [ "$(mk "$R_NPM" npm remote "${UP}/n/")" = "$R_NPM" ] || SETUP_ERR="${SETUP_ERR} ${R_NPM}"
 [ "$(mk "$R_PY" pypi remote "${UP}/py/")" = "$R_PY" ] || SETUP_ERR="${SETUP_ERR} ${R_PY}"
-for v in "$V_OB:docker" "$V_OL:docker" "$V_FT:docker" "$V_NPM:npm" "$V_PY:pypi"; do
+[ "$(mk "$R_GB" generic remote "${UP}/g/")" = "$R_GB" ] || SETUP_ERR="${SETUP_ERR} ${R_GB}"
+[ "$(mk "$R_GD" generic remote "${UP}/gd/")" = "$R_GD" ] || SETUP_ERR="${SETUP_ERR} ${R_GD}"
+[ "$(mk "$R_OD" docker remote "${UP}/od/")" = "$R_OD" ] || SETUP_ERR="${SETUP_ERR} ${R_OD}"
+for v in "$V_OB:docker" "$V_OL:docker" "$V_FT:docker" "$V_NPM:npm" "$V_PY:pypi" "$V_GMIX:generic" "$V_OMIX:docker"; do
   [ "$(mk "${v%%:*}" "${v##*:}" virtual)" = "${v%%:*}" ] || SETUP_ERR="${SETUP_ERR} ${v%%:*}"
 done
-for m in "$V_OB $R_OB 1" "$V_OL $R_OL 1" "$V_FT $R_OL 1" "$V_FT $R_OK 2" "$V_NPM $R_NPM 1" "$V_PY $R_PY 1"; do
+for m in "$V_OB $R_OB 1" "$V_OL $R_OL 1" "$V_FT $R_OL 1" "$V_FT $R_OK 2" "$V_NPM $R_NPM 1" "$V_PY $R_PY 1" \
+         "$V_GMIX $R_GB 1" "$V_GMIX $R_GD 2" "$V_OMIX $R_OD 1" "$V_OMIX $R_OB 2"; do
   # shellcheck disable=SC2086
   c="$(member $m)"
   case "$c" in 200|201|204) ;; *) SETUP_ERR="${SETUP_ERR} member(${m}):${c}";; esac
 done
-for l in "$R_OB {\"bytes_per_day\":1}" "$R_NPM {\"bytes_per_day\":1}" \
+for l in "$R_OB {\"bytes_per_day\":1}" "$R_NPM {\"bytes_per_day\":1}" "$R_GB {\"bytes_per_day\":1}" \
          "$R_OL {\"max_object_bytes\":${MIB}}" "$R_PY {\"max_object_bytes\":64}"; do
   c="$(api_code PUT "/api/v1/repositories/${l%% *}/upstream-limits" "${l#* }")"
   [ "$c" = "200" ] || SETUP_ERR="${SETUP_ERR} limits(${l%% *}):${c}"
@@ -219,5 +233,23 @@ note "virtual simple index over a 64-byte limit: ${code} code=$(code_of vpy)"
 [ "$code" = "502" ] && [ "$(code_of vpy)" = "UPSTREAM_OBJECT_TOO_LARGE" ] \
   || fail_g "answered ${code} $(code_of vpy), expected 502 UPSTREAM_OBJECT_TOO_LARGE: $(snip vpy)"
 finish_case "a PyPI virtual answers 503 for its member's object-size refusal"
+
+begin_test "FIX #6589: a refused member does not mask another member's outage: the virtual answers 503, not 429"
+reset_case
+code="$(fetch "/api/v1/repositories/${R_GB}/download/spend.bin" gspend)"
+[ "$code" = "200" ] || fail_g "the generic object that spends the budget answered ${code}: $(snip gspend)"
+spent="$(wait_spent "$R_GB")" || fail_g "${R_GB} reports bytes_today=${spent} after a 4 KiB pull"
+dgd="$(fetch "/api/v1/repositories/${R_GD}/download/cold.bin" gd)"
+dod="$(fetch "/v2/${R_OD}/app/blobs/${D2}" od)"
+note "the outage members answer directly: generic ${dgd}, OCI ${dod} (upstream GETs: $(mock_stat /gd/cold.bin get), $(mock_stat "/od/v2/app/blobs/${D2}" get))"
+gcode="$(fetch "/api/v1/repositories/${V_GMIX}/download/cold.bin" gmix)"
+note "generic virtual over [spent budget, upstream 503]: ${gcode} code=$(code_of gmix) Retry-After=$(retry_of gmix)"
+[ "$gcode" = "503" ] || fail_g "the generic virtual answered ${gcode} $(code_of gmix) (Retry-After $(retry_of gmix)), expected the outage's 503"
+# R_OB's budget was spent by the OCI budget case above.
+ocode="$(fetch "/v2/${V_OMIX}/app/blobs/${D2}" omix)"
+note "OCI virtual over [upstream 503, spent budget]: ${ocode} code=$(oci_code_of omix) Retry-After=$(retry_of omix)"
+[ "$ocode" = "503" ] && [ "$(oci_code_of omix)" = "UNAVAILABLE" ] \
+  || fail_g "the OCI virtual answered ${ocode} $(oci_code_of omix), expected 503 UNAVAILABLE"
+finish_case "a member's limit refusal masks another member's outage"
 
 end_suite
